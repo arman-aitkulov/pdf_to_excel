@@ -2,6 +2,7 @@
 
 import argparse
 import io
+import math
 import re
 import sys
 from pathlib import Path
@@ -50,6 +51,30 @@ def remove_lines(image):
     clean = image.copy()
     clean[cv2.dilate(lines, np.ones((3, 3), np.uint8)) > 0] = 255
     return clean, lines
+
+
+def deskew(image):
+    height, width = image.shape
+    lines = cv2.HoughLinesP(
+        255 - image, 1, np.pi / 1800, threshold=max(40, min(width, height) // 6),
+        minLineLength=max(40, min(width, height) // 4), maxLineGap=20
+    )
+    if lines is None:
+        return image
+    angles = []
+    for x1, y1, x2, y2 in lines[:, 0]:
+        angle = math.degrees(math.atan2(y2 - y1, x2 - x1))
+        angle = (angle + 45) % 90 - 45
+        if abs(angle) <= 10:
+            angles.append(angle)
+    if not angles or abs(np.median(angles)) < 0.3:
+        return image
+    matrix = cv2.getRotationMatrix2D((width / 2, height / 2), float(np.median(angles)), 1)
+    cosine, sine = abs(matrix[0, 0]), abs(matrix[0, 1])
+    new_width, new_height = int(height * sine + width * cosine), int(height * cosine + width * sine)
+    matrix[0, 2] += (new_width - width) / 2
+    matrix[1, 2] += (new_height - height) / 2
+    return cv2.warpAffine(image, matrix, (new_width, new_height), borderValue=255)
 
 
 def orient(image, language):
@@ -155,7 +180,7 @@ def to_excel(source, destination, dpi, language, rotation):
     workbook = Workbook()
     workbook.remove(workbook.active)
     for number, page in enumerate(image_pages(source, dpi), 1):
-        image = prepare(page)
+        image = deskew(prepare(page))
         if rotation == "auto":
             image = orient(image, language)
         else:
