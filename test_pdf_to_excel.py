@@ -30,6 +30,27 @@ def table_image():
     return image
 
 
+def broken_grid_table_image():
+    image = Image.new("RGB", (820, 520), "white")
+    draw = ImageDraw.Draw(image)
+    font = ImageFont.truetype(str(FONT), 30)
+    for x in (30, 270, 510, 790):
+        y = 30
+        while y < 450:
+            draw.line((x, y, x, min(y + 95, 450)), fill="black", width=3)
+            y += 115
+    for y in (30, 135, 240, 345, 450):
+        x = 30
+        while x < 790:
+            draw.line((x, y, min(x + 120, 790), y), fill="black", width=3)
+            x += 145
+    for r, row in enumerate((("Product", "Count", "Price"), ("Apples", "12", "25"),
+                             ("Oranges", "31", "42"), ("Bananas", "16", "19"))):
+        for c, value in enumerate(row):
+            draw.text((45 + c * 240, 58 + r * 105), value, font=font, fill="black")
+    return image
+
+
 class ConversionTests(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
@@ -114,11 +135,27 @@ class ConversionTests(unittest.TestCase):
         for sheet in workbook:
             self.assertEqual(list(sheet.values), [("Product", "Count", "Price"), ("Apples", "12", "25")])
 
+    @unittest.skipUnless(shutil.which("tesseract") and FONT.exists(), "Tesseract and DejaVu font required")
+    def test_broken_grid_scanned_table_uses_line_projection(self):
+        source = self.path / "broken-grid.tiff"
+        broken_grid_table_image().save(source)
+        result = self.path / "broken-grid.xlsx"
+        pdf_to_excel.to_excel(source, result, 300, "eng", "0")
+        rows = list(load_workbook(result).active.values)
+        self.assertEqual(rows[0], ("Product", "Count", "Price"))
+        self.assertEqual(rows[1], ("Apples", "12", "25"))
+        self.assertEqual(rows[3], ("Bananas", "16", "19"))
+
     def test_cli_rejects_bad_extensions_and_dpi(self):
         with self.assertRaises(SystemExit):
             pdf_to_excel.main(["pdf", "input.pdf", "output.pdf"])
         with self.assertRaises(SystemExit):
             pdf_to_excel.main(["excel", "input.tif", "output.xlsx", "--dpi", "0"])
+
+    def test_cli_accepts_common_image_formats_for_excel(self):
+        with patch.object(pdf_to_excel, "to_excel", return_value=None):
+            self.assertEqual(pdf_to_excel.main(["excel", "input.jpg", "output.xlsx"]), 0)
+            self.assertEqual(pdf_to_excel.main(["excel", "input.png", "output.xlsx"]), 0)
 
 
 if __name__ == "__main__":

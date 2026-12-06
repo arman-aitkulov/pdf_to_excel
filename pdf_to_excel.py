@@ -39,6 +39,14 @@ def prepare(image):
 
 
 def remove_lines(image):
+    horizontal, vertical = line_masks(image)
+    lines = cv2.bitwise_or(horizontal, vertical)
+    clean = image.copy()
+    clean[cv2.dilate(lines, np.ones((3, 3), np.uint8)) > 0] = 255
+    return clean, lines
+
+
+def line_masks(image):
     inverted = 255 - image
     height, width = image.shape
     horizontal = cv2.morphologyEx(
@@ -47,10 +55,64 @@ def remove_lines(image):
     vertical = cv2.morphologyEx(
         inverted, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, max(40, height // 12)))
     )
-    lines = cv2.bitwise_or(horizontal, vertical)
-    clean = image.copy()
-    clean[cv2.dilate(lines, np.ones((3, 3), np.uint8)) > 0] = 255
-    return clean, lines
+    return horizontal, vertical
+
+
+def line_positions(mask, threshold, max_gap=6):
+    indices = np.flatnonzero(mask >= threshold)
+    if not len(indices):
+        return []
+    groups = [[int(indices[0])]]
+    for index in indices[1:]:
+        if index - groups[-1][-1] <= max_gap:
+            groups[-1].append(int(index))
+        else:
+            groups.append([int(index)])
+    return [int(round(float(np.mean(group)))) for group in groups]
+
+
+def trim_table(table):
+    if not table:
+        return []
+    rows = [list(row) for row in table]
+    while rows and all(not value.strip() for value in rows[0]):
+        rows.pop(0)
+    while rows and all(not value.strip() for value in rows[-1]):
+        rows.pop()
+    if not rows:
+        return []
+    width = max(len(row) for row in rows)
+    for row in rows:
+        row.extend([""] * (width - len(row)))
+    keep = [any(row[column].strip() for row in rows) for column in range(width)]
+    return [[value for value, use in zip(row, keep) if use] for row in rows]
+
+
+def table_quality(table):
+    if not table:
+        return -1.0
+    rows = [list(row) for row in table if any(value.strip() for value in row)]
+    if not rows:
+        return -1.0
+    width = max(len(row) for row in rows)
+    for row in rows:
+        row.extend([""] * (width - len(row)))
+    non_empty = [value for row in rows for value in row if value.strip()]
+    if not non_empty:
+        return -1.0
+    alnum = sum(any(char.isalnum() for char in value) for value in non_empty)
+    density = len(non_empty) / (len(rows) * width)
+    return alnum + density * 40 - width * 0.8 - len(rows) * 0.2
+
+
+def ocr_cell(cell, language):
+    if min(cell.shape) < 40:
+        cell = cv2.resize(cell, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
+    psm = 7 if cell.shape[0] <= 90 else 6
+    text = pytesseract.image_to_string(
+        cell, lang=language, config=f"--oem 1 --psm {psm} -c preserve_interword_spaces=1"
+    )
+    return " ".join(text.split())
 
 
 def deskew(image):
@@ -108,37 +170,33 @@ def coordinates(values, tolerance):
 
 
 def ruled_table(image, language):
-    clean, lines = remove_lines(image)
-    contours, _ = cv2.findContours(lines, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
-    boxes = []
-    for contour in contours:
-        x, y, w, h = cv2.boundingRect(contour)
-        if w >= 20 and h >= 15:
-            boxes.append((x, y, w, h))
-    # Keep inner cell contours rather than the enclosing table contour.
-    boxes = [
-        box for box in boxes
-        if not any(
-            other != box and other[0] > box[0] and other[1] > box[1]
-            and other[0] + other[2] < box[0] + box[2]
-            and other[1] + other[3] < box[1] + box[3]
-            for other in boxes
-        )
-    ]
-    if len(boxes) < 2:
-        return []
-    rows = coordinates([y for x, y, w, h in boxes], 10)
-    columns = coordinates([x for x, y, w, h in boxes], 10)
+    clean, _ = remove_lines(image)
+    horizontal, vertical = line_masks(image)
+    horizontal_projection = np.count_nonzero(horizontal, axis=1)
+    vertical_projection = np.count_nonzero(vertical, axis=0)
+    rows = line_positions(horizontal_projection, max(20, image.shape[1] // 4))
+    columns = line_positions(vertical_projection, max(20, image.shape[0] // 4))
     if len(rows) < 2 or len(columns) < 2:
         return []
-    table = [["" for _ in columns] for _ in rows]
-    for x, y, w, h in boxes:
-        row = min(range(len(rows)), key=lambda i: abs(rows[i] - y))
-        col = min(range(len(columns)), key=lambda i: abs(columns[i] - x))
-        cell = clean[y:y + h, x:x + w]
-        text = pytesseract.image_to_string(cell, lang=language, config="--psm 6")
-        table[row][col] = " ".join(text.split())
-    return table
+    row_ranges = [(top, bottom) for top, bottom in zip(rows, rows[1:]) if bottom - top >= 12]
+    column_ranges = [(left, right) for left, right in zip(columns, columns[1:]) if right - left >= 12]
+    if not row_ranges or not column_ranges:
+        return []
+    table = []
+    for top, bottom in row_ranges:
+        row = []
+        for left, right in column_ranges:
+            x_pad = max(1, (right - left) // 25)
+            y_pad = max(1, (bottom - top) // 25)
+            y1, y2 = max(0, top + y_pad), min(clean.shape[0], bottom - y_pad)
+            x1, x2 = max(0, left + x_pad), min(clean.shape[1], right - x_pad)
+            if y2 <= y1 or x2 <= x1:
+                row.append("")
+                continue
+            cell = clean[y1:y2, x1:x2]
+            row.append(ocr_cell(cell, language))
+        table.append(row)
+    return trim_table(table)
 
 
 def unruled_table(image, language):
@@ -185,7 +243,9 @@ def to_excel(source, destination, dpi, language, rotation):
             image = orient(image, language)
         else:
             image = np.ascontiguousarray(np.rot90(image, int(rotation) // 90))
-        table = ruled_table(image, language) or unruled_table(image, language)
+        ruled = ruled_table(image, language)
+        unruled = trim_table(unruled_table(image, language))
+        table = ruled if table_quality(ruled) >= table_quality(unruled) else unruled
         sheet = workbook.create_sheet(f"Page {number}")
         for row in table:
             sheet.append([re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", value) for value in row])
@@ -231,7 +291,7 @@ def main(argv=None):
     pdf.add_argument("input", type=Path)
     pdf.add_argument("output", type=Path)
     args = parser.parse_args(argv)
-    allowed = (".tif", ".tiff", ".pdf") if args.command == "excel" else (".tif", ".tiff")
+    allowed = (".tif", ".tiff", ".pdf", ".jpg", ".jpeg", ".png") if args.command == "excel" else (".tif", ".tiff")
     expected = ".xlsx" if args.command == "excel" else ".pdf"
     if args.input.suffix.lower() not in allowed or args.output.suffix.lower() != expected:
         parser.error(f"Expected input {', '.join(allowed)} and output {expected}")
